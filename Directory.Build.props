@@ -1,0 +1,10 @@
+<Project>
+  <PropertyGroup Condition="'$(OS)' != 'Windows_NT'">
+    <RestoreFallbackFolders></RestoreFallbackFolders>
+    <RestoreIgnoreFailedSources>true</RestoreIgnoreFailedSources>
+  </PropertyGroup>
+
+  <PropertyGroup>
+    <DefaultItemExcludes>$(DefaultItemExcludes);**/obj-*/**;**/bin-*/**</DefaultItemExcludes>
+  </PropertyGroup>
+</Project>

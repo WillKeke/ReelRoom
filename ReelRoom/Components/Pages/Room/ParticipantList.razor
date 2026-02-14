@@ -1,0 +1,23 @@
+@using ReelRoom.Shared.Contracts
+
+<section class="wp-card wp-panel">
+    <header class="wp-panel-header">
+        <h3>Participants</h3>
+    </header>
+    <ul class="wp-list">
+        @foreach (var participant in Participants)
+        {
+            <li class="wp-list-item">
+                <span>@participant.Nickname</span>
+                @if (participant.IsHost)
+                {
+                    <span class="wp-badge">Host</span>
+                }
+            </li>
+        }
+    </ul>
+</section>
+
+@code {
+    [Parameter] public IEnumerable<ParticipantDto> Participants { get; set; } = Array.Empty<ParticipantDto>();
+}

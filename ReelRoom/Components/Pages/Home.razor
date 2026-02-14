@@ -1,0 +1,160 @@
+@page "/"
+@rendermode InteractiveServer
+
+@inject NavigationManager NavigationManager
+@inject IJSRuntime JS
+
+@using System.Net.Http.Json
+@using System.Net
+@using System.Text.RegularExpressions
+@using ReelRoom.Rooming
+@using ReelRoom.Shared.Contracts
+
+<PageTitle>ReelRoom</PageTitle>
+
+<div class="wp-page">
+    <section class="wp-card wp-hero">
+        <p class="wp-kicker">Welcome</p>
+        <h1>ReelRoom</h1>
+        <p class="wp-muted wp-hero-subtitle">Create or join a room and watch YouTube together with synced playback, chat, and reactions.</p>
+    </section>
+
+    <div class="wp-grid">
+        <section class="wp-card wp-panel">
+            <header class="wp-panel-header">
+                <h2>Create a Room</h2>
+            </header>
+            <div class="wp-stack">
+                <p class="wp-muted">Generate a host room and share the guest invite URL.</p>
+                <button class="wp-button wp-button-primary" @onclick="CreateRoomAsync">Create new room</button>
+                @if (!string.IsNullOrWhiteSpace(_createdHostUrl))
+                {
+                    <div class="wp-stack">
+                        <p class="wp-muted">Host link:</p>
+                        <p>
+                            <a href="@_createdHostUrl">Click here to enter room</a>
+                        </p>
+                        <div class="wp-stack">
+                            <button class="wp-button wp-button-secondary" @onclick="CopyCreatedGuestLinkAsync">Copy invite link</button>
+                            @if (_copyStatus is not null)
+                            {
+                                <span class="wp-muted">@_copyStatus</span>
+                            }
+                        </div>
+                    </div>
+                }
+            </div>
+        </section>
+
+        <section class="wp-card wp-panel">
+            <header class="wp-panel-header">
+                <h2>Join a Room</h2>
+            </header>
+            <div class="wp-stack">
+                <label class="wp-field">
+                    <span>Room ID or room link</span>
+                    <input class="wp-input" @bind="_joinInput" placeholder="Room ID or /room/{id}" />
+                </label>
+                <button class="wp-button wp-button-primary" @onclick="JoinRoomAsync">Join</button>
+            </div>
+            @if (_joinError is not null)
+            {
+                <div class="wp-banner wp-banner-error">@_joinError</div>
+            }
+        </section>
+    </div>
+
+    <section class="wp-card wp-how-card">
+        <header class="wp-panel-header">
+            <h2>How it works</h2>
+        </header>
+        <ol class="wp-how-list">
+            <li>Use <strong>Create room</strong> to get your host and guest links.</li>
+            <li>Share the guest link with friends.</li>
+            <li>Host pastes a YouTube URL in the room page to load a video.</li>
+            <li>Guests join from the room link; playback, chat, and reactions stay in sync.</li>
+        </ol>
+    </section>
+</div>
+
+@code {
+    private readonly HttpClient _httpClient = new();
+    private string? _createdHostUrl;
+    private string? _createdGuestUrl;
+    private string? _copyStatus;
+    private string _joinInput = string.Empty;
+    private string? _joinError;
+
+    protected override void OnInitialized()
+    {
+        _httpClient.BaseAddress = new Uri(NavigationManager.BaseUri);
+    }
+
+    private async Task CreateRoomAsync()
+    {
+        var response = await _httpClient.PostAsJsonAsync("api/rooms", new { });
+        if (!response.IsSuccessStatusCode)
+        {
+            _joinError = "Could not create room at this time.";
+            return;
+        }
+
+        var room = await response.Content.ReadFromJsonAsync<RoomCreateResponse>();
+        if (room == null)
+        {
+            _joinError = "Could not parse room response.";
+            return;
+        }
+
+        _createdHostUrl = room.HostUrl;
+        _createdGuestUrl = room.GuestUrl;
+        _copyStatus = null;
+        StateHasChanged();
+    }
+
+    private async Task CopyCreatedGuestLinkAsync()
+    {
+        if (_createdGuestUrl is null)
+        {
+            return;
+        }
+
+        var copied = await JS.InvokeAsync<bool>("watchParty.copyToClipboard", _createdGuestUrl);
+        _copyStatus = copied ? "Guest invite copied." : "Copy blocked by browser.";
+    }
+
+    private async Task JoinRoomAsync()
+    {
+        _joinError = null;
+        var roomId = ParseRoomId(_joinInput);
+        if (string.IsNullOrWhiteSpace(roomId))
+        {
+            _joinError = "Enter a valid room id or /room/{roomId} link.";
+            return;
+        }
+
+        NavigationManager.NavigateTo($"/room/{WebUtility.UrlEncode(roomId)}");
+        await Task.CompletedTask;
+    }
+
+    private static string ParseRoomId(string input)
+    {
+        var trimmed = input.Trim();
+        if (string.IsNullOrWhiteSpace(trimmed))
+        {
+            return string.Empty;
+        }
+
+        if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri))
+        {
+            return RoomValidation.TryNormalizeRoomId(trimmed, out var normalizedRoomId)
+                ? normalizedRoomId
+                : string.Empty;
+        }
+
+        var match = Regex.Match(uri.AbsolutePath, @"/room/([^/]+)", RegexOptions.IgnoreCase);
+        return match.Success && RoomValidation.TryNormalizeRoomId(match.Groups[1].Value, out var normalizedRoomIdFromPath)
+            ? normalizedRoomIdFromPath
+            : string.Empty;
+    }
+}

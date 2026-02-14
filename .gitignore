@@ -1,0 +1,58 @@
+# Visual Studio files
+.vs/
+*.user
+*.suo
+*.sln.docstates
+
+# Build artifacts
+bin/
+obj/
+bin*/
+obj*/
+
+# Publish output
+publish/
+out/
+
+# Other common files to ignore
+*.log
+*.cache
+*.diff
+*.patch
+*.orig
+*.rej
+*.pdb
+*.exe
+*.dll
+*.dbmdl
+*.jfm
+*.localhistory/
+*.DS_Store
+*.ncrunch*
+*.ndu
+Thumbs.db
+
+# Ignore local NuGet cache
+.dotnet_home/
+.dotnet_home/.local/
+.dotnet_home/.local/share/
+.dotnet_home/.local/share/NuGet/
+.dotnet_home/.local/share/NuGet/http-cache/
+
+# Rider / VS Code
+.idea/
+.vscode/
+
+# Test results
+TestResults/
+
+# EF Core migrations snapshots (optional if auto-generated)
+*.snapshot
+
+# Node (if you ever add frontend tooling)
+node_modules/
+
+# Azure / local secrets
+appsettings.Development.json
+secrets.json
+

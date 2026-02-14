@@ -1,0 +1,98 @@
+@using Microsoft.JSInterop
+@using ReelRoom.Client.Interop
+
+<div id="@ElementId" class="@PlayerClass" @attributes="PlayerAttributes"></div>
+
+@implements IAsyncDisposable
+
+@code {
+    [Inject] public IJSRuntime JS { get; set; } = null!;
+
+    [Parameter] public string? VideoId { get; set; }
+    [Parameter] public bool IsHost { get; set; }
+    [Parameter] public EventCallback<double> OnCurrentTimeChanged { get; set; }
+    [Parameter] public EventCallback<string> OnPlaybackError { get; set; }
+    [Parameter] public EventCallback OnPlayerReady { get; set; }
+    [Parameter(CaptureUnmatchedValues = true)]
+    public Dictionary<string, object>? AdditionalAttributes { get; set; }
+
+    private string PlayerClass = "wp-room-player";
+    private Dictionary<string, object>? PlayerAttributes;
+
+    protected override void OnParametersSet()
+    {
+        PlayerAttributes = AdditionalAttributes is null
+            ? null
+            : new Dictionary<string, object>(AdditionalAttributes);
+
+        if (PlayerAttributes is not null
+            && PlayerAttributes.TryGetValue("class", out var classValue))
+        {
+            PlayerClass = $"wp-room-player {(classValue?.ToString() ?? string.Empty)}".Trim();
+            PlayerAttributes.Remove("class");
+            return;
+        }
+
+        PlayerClass = "wp-room-player";
+    }
+
+    private string ElementId = $"yt-player-{Guid.NewGuid():N}";
+    private YouTubePlayerInterop? _interop;
+
+    protected override void OnInitialized()
+    {
+        _interop = new YouTubePlayerInterop(JS);
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender || _interop is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _interop!.InitializeAsync(ElementId, DotNetObjectReference.Create<object>(this), VideoId);
+            await OnPlayerReady.InvokeAsync();
+        }
+        catch (Exception ex)
+        {
+            await OnPlaybackError.InvokeAsync($"Video player initialization failed: {ex.Message}");
+        }
+    }
+
+    public async Task LoadVideoAsync(string? videoId)
+    {
+        if (string.IsNullOrWhiteSpace(videoId))
+        {
+            return;
+        }
+
+        await _interop!.LoadVideoAsync(ElementId, videoId);
+    }
+
+    public Task PlayAsync() => _interop!.PlayAsync(ElementId);
+
+    public Task PauseAsync() => _interop!.PauseAsync(ElementId);
+
+    public Task SeekToAsync(double timeSeconds) => _interop!.SeekToAsync(ElementId, timeSeconds);
+
+    public async Task<double> GetCurrentTimeAsync() => await _interop!.GetCurrentTimeAsync(ElementId);
+
+    public async Task<int> GetPlayerStateAsync() => await _interop!.GetPlayerStateAsync(ElementId);
+
+    [JSInvokable]
+    public async Task OnPlayerError(string message)
+    {
+        await OnPlaybackError.InvokeAsync(message);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_interop is not null)
+        {
+            await _interop.DisposeAsync();
+        }
+    }
+}

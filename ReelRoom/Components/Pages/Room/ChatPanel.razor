@@ -1,0 +1,38 @@
+@using ReelRoom.Shared.Contracts
+
+<section class="wp-card wp-panel">
+    <header class="wp-panel-header">
+        <h3>Chat</h3>
+    </header>
+    <div class="wp-scroll-pane wp-chat-feed">
+        @foreach (var message in Messages)
+        {
+            <div class="wp-chat-item">
+                <strong>@message.Nickname:</strong> @message.Message
+                <span class="wp-muted"> @message.SentAtUtc.ToLocalTime():HH:mm:ss</span>
+            </div>
+        }
+    </div>
+    <div class="wp-chat-actions">
+        <input class="wp-input" @bind="_messageText" maxlength="300" placeholder="Type a message" />
+        <button class="wp-button wp-button-primary" @onclick="Send">Send</button>
+    </div>
+</section>
+
+@code {
+    [Parameter] public IEnumerable<ChatMessageDto> Messages { get; set; } = Array.Empty<ChatMessageDto>();
+    [Parameter] public EventCallback<string> OnSendChat { get; set; }
+
+    private string _messageText = string.Empty;
+
+    private async Task Send()
+    {
+        if (string.IsNullOrWhiteSpace(_messageText))
+        {
+            return;
+        }
+
+        await OnSendChat.InvokeAsync(_messageText);
+        _messageText = string.Empty;
+    }
+}

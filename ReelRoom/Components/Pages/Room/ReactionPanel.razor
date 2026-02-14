@@ -1,0 +1,30 @@
+@using ReelRoom.Shared.Contracts
+
+<section class="wp-card wp-panel">
+    <header class="wp-panel-header">
+        <h3>Reactions</h3>
+    </header>
+    <div class="wp-recent-reactions-inline">
+        @foreach (var reaction in Reactions)
+        {
+            <div class="wp-reaction-item">
+                <span class="wp-reaction-emoji">@reaction.Emoji</span>
+                <span class="wp-reaction-meta">
+                    @reaction.Nickname · @reaction.VideoTimeSeconds:0.0s
+                </span>
+            </div>
+        }
+    </div>
+    <div class="wp-reaction-actions">
+        @foreach (var emoji in AllowedEmojis)
+        {
+            <button type="button" class="wp-button wp-button-emoji" @onclick="() => OnReaction.InvokeAsync(emoji)">@emoji</button>
+        }
+    </div>
+</section>
+
+@code {
+    [Parameter] public IEnumerable<ReactionDto> Reactions { get; set; } = Array.Empty<ReactionDto>();
+    [Parameter] public IEnumerable<string> AllowedEmojis { get; set; } = new[] { "😀", "😄", "👍", "👏", "🎉", "🔥" };
+    [Parameter] public EventCallback<string> OnReaction { get; set; }
+}

@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="ReelRoom.Client/ReelRoom.Client.csproj" />
+  <Project Path="ReelRoom/ReelRoom.csproj" />
+  <Project Path="ReelRoom.Shared/ReelRoom.Shared.csproj" />
+  <Project Path="ReelRoom.Tests/ReelRoom.Tests.csproj" />
+</Solution>

@@ -1,0 +1,758 @@
+@page "/room/{RoomId}"
+@rendermode @(new InteractiveServerRenderMode(prerender: false))
+@namespace ReelRoom.Components.Rooms
+
+@using System.Text.Json
+@using ReelRoom.Components.Pages.Room
+@using ReelRoom.Shared.Contracts
+@using ReelRoom.Rooming
+@using Microsoft.AspNetCore.SignalR.Client
+
+@inject NavigationManager NavigationManager
+@inject IJSRuntime JS
+
+<PageTitle>ReelRoom</PageTitle>
+
+<div class="wp-page">
+    <RoomHeader RoomId="RoomId" ParticipantsCount="_viewModel.Participants.Count" OnCopyInvite="CopyInvite" />
+
+    @if (!string.IsNullOrWhiteSpace(_errorMessage))
+    {
+        <div class="wp-card wp-banner wp-banner-error">@_errorMessage</div>
+    }
+
+    @if (!_isHostAvailable)
+    {
+        <div class="wp-card wp-banner wp-banner-warning">Host left. Controls are disabled until host returns.</div>
+    }
+
+    <section class="wp-card wp-status-strip">
+        <div class="wp-status-item">
+            <div class="wp-status-label">Status</div>
+            <div class="wp-status-value">@_viewModel.ConnectionStatus</div>
+        </div>
+        <div class="wp-status-item">
+            <div class="wp-status-label">Role</div>
+            <div class="wp-status-value">
+                @(_viewModel.IsHost ? "Host" : "Guest")
+            </div>
+        </div>
+        <div class="wp-status-item">
+            <div class="wp-status-label">Room link</div>
+            <div class="wp-status-value">
+                <a href="/room/@RoomId">/room/@RoomId</a>
+            </div>
+        </div>
+    </section>
+
+    <div class="wp-room-layout">
+        <section class="wp-room-main">
+            <section class="wp-card wp-player-panel">
+                <div class="wp-panel-header">
+                    <h2>Watch Together</h2>
+                </div>
+                <YouTubePlayer @ref="_player" VideoId="_viewModel.VideoId" OnPlaybackError="OnPlaybackError" OnPlayerReady="OnPlayerReadyAsync" />
+
+                @if (_viewModel.IsHost)
+                {
+                    @if (string.IsNullOrWhiteSpace(_viewModel.VideoId))
+                    {
+                        <p class="wp-host-notice">Load a YouTube URL to start playback for everyone.</p>
+                    }
+                    else
+                    {
+                        <p class="wp-muted">Host controls are synced to all connected clients.</p>
+                    }
+                }
+                else
+                {
+                    <p class="wp-muted">Syncs from host state. Playback only updates automatically.</p>
+                }
+            </section>
+
+            @if (_viewModel.IsHost)
+            {
+                <section class="wp-card wp-stack wp-host-controls">
+                    <div class="wp-panel-header">
+                        <h2>Host Controls</h2>
+                    </div>
+                    <label class="wp-field">
+                        <span>YouTube URL or ID</span>
+                        <input class="wp-input" @bind="_videoUrl" placeholder="https://youtu.be/... or video id" />
+                    </label>
+                    <div class="wp-control-grid">
+                        <button class="wp-button wp-button-primary" @onclick="HostLoadAsync" disabled="@(!_viewModel.IsHost)">Load Video</button>
+                    </div>
+                    <div class="wp-control-grid">
+                        <button class="wp-button wp-button-secondary" @onclick="HostPlayAsync" disabled="@(!_viewModel.IsHost)">Play</button>
+                        <button class="wp-button wp-button-secondary" @onclick="HostPauseAsync" disabled="@(!_viewModel.IsHost)">Pause</button>
+                    </div>
+                    <div class="wp-control-grid wp-seek-row">
+                        <input class="wp-input" @bind="_seekSeconds" placeholder="Seek seconds" />
+                        <button class="wp-button wp-button-secondary" @onclick="HostSeekAsync" disabled="@(!_viewModel.IsHost)">Seek</button>
+                    </div>
+                </section>
+            }
+        </section>
+
+        <aside class="wp-room-sidebar">
+            <ParticipantList Participants="_viewModel.Participants" />
+            <ChatPanel Messages="_viewModel.Messages" OnSendChat="SendChatAsync" />
+            <ReactionPanel Reactions="_viewModel.Reactions" OnReaction="SendReactionAsync" />
+
+            @if (_viewModel.Reactions.Count > 0)
+            {
+                <section class="wp-card wp-recent-reactions">
+                    <h4>Latest Reactions</h4>
+                    <div class="wp-reaction-timeline">
+                        @foreach (var reaction in _viewModel.Reactions.TakeLast(5))
+                        {
+                            <span class="wp-pill">@reaction.Nickname @reaction.Emoji</span>
+                        }
+                    </div>
+                </section>
+            }
+        </aside>
+    </div>
+</div>
+
+@implements IAsyncDisposable
+@code {
+    [Parameter] public string RoomId { get; set; } = string.Empty;
+
+    private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan CorrectionCooldown = TimeSpan.FromSeconds(2);
+
+    private readonly RoomStateViewModel _viewModel = new();
+    private HubConnection? _hubConnection;
+    private string _hostKey = string.Empty;
+    private string _errorMessage = string.Empty;
+    private string _nickname = string.Empty;
+    private bool _isInitialized;
+    private string _videoUrl = string.Empty;
+    private string _seekSeconds = "0";
+    private bool _isHostAvailable = true;
+    private DateTimeOffset _lastDriftCorrectionUtc = DateTimeOffset.MinValue;
+    private CancellationTokenSource? _heartbeatCancellation;
+    private YouTubePlayer? _player;
+    private bool _isPlayerReady;
+    private string? _pendingVideoId;
+    private double _pendingCurrentTimeSeconds = 0;
+    private bool _pendingIsPlaying = false;
+
+    protected override async Task OnInitializedAsync()
+    {
+        var absolute = NavigationManager.ToAbsoluteUri(NavigationManager.Uri);
+        _hostKey = ParseHostKey(absolute.Query);
+
+        if (!RoomValidation.TryNormalizeRoomId(RoomId, out var normalizedRoomId))
+        {
+            _errorMessage = "Invalid room id.";
+            _viewModel.RoomId = string.Empty;
+            return;
+        }
+
+        RoomId = normalizedRoomId;
+        _viewModel.RoomId = RoomId;
+    }
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!firstRender || _isInitialized)
+        {
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(_viewModel.RoomId))
+        {
+            return;
+        }
+
+        await EnsureNicknameAsync();
+        _isInitialized = true;
+        await ConnectToHubAsync();
+    }
+
+    private static string ParseHostKey(string query)
+    {
+        if (string.IsNullOrWhiteSpace(query) || !query.StartsWith("?", StringComparison.Ordinal))
+        {
+            return string.Empty;
+        }
+
+        foreach (var pair in query[1..].Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var parts = pair.Split('=', 2, StringSplitOptions.None);
+            if (parts.Length == 2 && parts[0].Equals("host", StringComparison.OrdinalIgnoreCase))
+            {
+                return Uri.UnescapeDataString(parts[1]);
+            }
+        }
+
+        return string.Empty;
+    }
+
+    private async Task EnsureNicknameAsync()
+    {
+        var existing = await JS.InvokeAsync<string>("watchParty.getLocalStorageItem", "watchParty.nickname");
+        if (!string.IsNullOrWhiteSpace(existing))
+        {
+            _nickname = existing[..Math.Min(existing.Length, 20)].Trim();
+            return;
+        }
+
+        var entered = await JS.InvokeAsync<string>("prompt", "Pick a nickname (max 20)");
+        entered = (entered ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(entered))
+        {
+            entered = "Guest";
+        }
+
+        _nickname = entered[..Math.Min(entered.Length, 20)];
+        await JS.InvokeVoidAsync("watchParty.setLocalStorageItem", "watchParty.nickname", _nickname);
+    }
+
+    private async Task ConnectToHubAsync()
+    {
+        _viewModel.ConnectionStatus = "Connecting";
+        _viewModel.IsHost = !string.IsNullOrWhiteSpace(_hostKey);
+        StateHasChanged();
+
+        var hubUrl = NavigationManager.ToAbsoluteUri("/hubs/room");
+        _hubConnection = new HubConnectionBuilder()
+            .WithUrl(hubUrl)
+            .WithAutomaticReconnect()
+            .Build();
+
+        _hubConnection.On<RoomSnapshotDto>("RoomSnapshot", OnRoomSnapshot);
+        _hubConnection.On<IEnumerable<ParticipantDto>>("ParticipantsUpdated", OnParticipantsUpdated);
+        _hubConnection.On<ChatMessageDto>("ChatMessageReceived", OnChatMessage);
+        _hubConnection.On<ReactionDto>("ReactionReceived", OnReaction);
+        _hubConnection.On<RoomErrorDto>("RoomError", OnRoomError);
+        _hubConnection.On<PlaybackStateDto>("PlaybackUpdated", OnPlaybackUpdated);
+        _hubConnection.On<string?, string?, bool, double>("VideoChanged", OnVideoChanged);
+
+        _hubConnection.Reconnecting += ex =>
+        {
+            _viewModel.ConnectionStatus = "Reconnecting...";
+            _ = InvokeAsync(() =>
+            {
+                StateHasChanged();
+                return Task.CompletedTask;
+            });
+            return Task.CompletedTask;
+        };
+
+        _hubConnection.Reconnected += _args =>
+        {
+            _viewModel.ConnectionStatus = "Connected";
+            _ = InvokeAsync(() =>
+            {
+                StateHasChanged();
+                return Task.CompletedTask;
+            });
+            return Task.CompletedTask;
+        };
+
+        _hubConnection.Closed += async _ =>
+        {
+            await InvokeAsync(() =>
+            {
+                _viewModel.ConnectionStatus = "Disconnected";
+                _isHostAvailable = false;
+                StopHeartbeat();
+                StateHasChanged();
+                return Task.CompletedTask;
+            });
+        };
+
+        try
+        {
+            await _hubConnection.StartAsync();
+            _viewModel.ConnectionStatus = "Connected";
+            await _hubConnection.InvokeAsync("JoinRoom", RoomId, _nickname, string.IsNullOrWhiteSpace(_hostKey) ? null : _hostKey);
+        }
+        catch (Exception ex)
+        {
+            _errorMessage = ex.Message;
+            _viewModel.ConnectionStatus = "Disconnected";
+        }
+
+        StateHasChanged();
+    }
+
+    private async Task HostLoadAsync()
+    {
+        if (_hubConnection?.State != HubConnectionState.Connected)
+        {
+            return;
+        }
+
+        var video = _videoUrl.Trim();
+        if (string.IsNullOrWhiteSpace(video))
+        {
+            return;
+        }
+
+        try
+        {
+            await _hubConnection.SendAsync("HostSetVideo", RoomId, new SetVideoDto(video));
+        }
+        catch (Exception ex)
+        {
+            _errorMessage = ex.Message;
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    private async Task HostPlayAsync()
+    {
+        if (_hubConnection?.State != HubConnectionState.Connected)
+        {
+            return;
+        }
+
+        try
+        {
+            if (_player is not null)
+            {
+                await _player.PlayAsync();
+            }
+
+            await _hubConnection.SendAsync("HostPlay", RoomId);
+        }
+        catch (Exception ex)
+        {
+            _errorMessage = ex.Message;
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    private async Task HostPauseAsync()
+    {
+        if (_hubConnection?.State != HubConnectionState.Connected)
+        {
+            return;
+        }
+
+        try
+        {
+            if (_player is not null)
+            {
+                await _player.PauseAsync();
+            }
+
+            await _hubConnection.SendAsync("HostPause", RoomId);
+        }
+        catch (Exception ex)
+        {
+            _errorMessage = ex.Message;
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    private async Task HostSeekAsync()
+    {
+        if (_hubConnection?.State != HubConnectionState.Connected || !double.TryParse(_seekSeconds, out var seconds))
+        {
+            return;
+        }
+
+        var clamped = Math.Max(0, seconds);
+
+        try
+        {
+            if (_player is not null)
+            {
+                await _player.SeekToAsync(clamped);
+            }
+
+            await _hubConnection.SendAsync("HostSeek", RoomId, clamped);
+        }
+        catch (Exception ex)
+        {
+            _errorMessage = ex.Message;
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    private async void OnRoomSnapshot(RoomSnapshotDto snapshot)
+    {
+        _viewModel.VideoId = snapshot.VideoId;
+        _viewModel.IsPlaying = snapshot.IsPlaying;
+        _viewModel.CurrentTimeSeconds = snapshot.CurrentTimeSeconds;
+        _viewModel.ServerTimeUnixMs = snapshot.ServerTimeUnixMs;
+        _viewModel.IsHost = snapshot.IsCallerHost;
+        _viewModel.Participants.Clear();
+        _viewModel.Participants.AddRange(snapshot.Participants);
+
+        RefreshRoleAndHostPresence();
+
+        if (string.IsNullOrWhiteSpace(snapshot.VideoId))
+        {
+            _pendingVideoId = null;
+            await InvokeAsync(StateHasChanged);
+            UpdateHostHeartbeat();
+            return;
+        }
+
+        await ApplyRoomVideoAsync(snapshot.VideoId, snapshot.IsPlaying, snapshot.CurrentTimeSeconds);
+
+        await InvokeAsync(StateHasChanged);
+        UpdateHostHeartbeat();
+    }
+
+    private void OnParticipantsUpdated(IEnumerable<ParticipantDto> participants)
+    {
+        _viewModel.Participants.Clear();
+        _viewModel.Participants.AddRange(participants);
+
+        RefreshRoleAndHostPresence();
+        UpdateHostHeartbeat();
+        InvokeAsync(StateHasChanged);
+    }
+
+    private async void OnChatMessage(ChatMessageDto message)
+    {
+        _viewModel.Messages.Add(message);
+        if (_viewModel.Messages.Count > 80)
+        {
+            _viewModel.Messages.RemoveAt(0);
+        }
+
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async void OnReaction(ReactionDto reaction)
+    {
+        _viewModel.Reactions.Add(reaction);
+        if (_viewModel.Reactions.Count > 30)
+        {
+            _viewModel.Reactions.RemoveAt(0);
+        }
+
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async void OnRoomError(RoomErrorDto error)
+    {
+        _viewModel.ErrorMessage = $"[{error.Code}] {error.Message}";
+        _errorMessage = _viewModel.ErrorMessage;
+
+        if (error.Code == RoomErrorCode.NotHost && !_viewModel.IsHost)
+        {
+            _isHostAvailable = false;
+        }
+
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async void OnPlaybackUpdated(PlaybackStateDto state)
+    {
+        _viewModel.IsPlaying = state.IsPlaying;
+        _viewModel.CurrentTimeSeconds = state.CurrentTimeSeconds;
+        _viewModel.ServerTimeUnixMs = state.ServerReceivedUnixMs;
+
+        if (_player is null || _viewModel.IsHost)
+        {
+            return;
+        }
+
+        try
+        {
+            var (localTime, playerState) = await TryGetPlaybackStateAsync();
+            if (!localTime.HasValue || !playerState.HasValue)
+            {
+                return;
+            }
+
+            var now = DateTimeOffset.UtcNow;
+            var lagSeconds = Math.Max(0, now.ToUnixTimeMilliseconds() - state.ServerReceivedUnixMs) / 1000.0;
+            var targetTime = state.IsPlaying ? state.CurrentTimeSeconds + lagSeconds : state.CurrentTimeSeconds;
+            var drift = Math.Abs(localTime.Value - targetTime);
+
+            var isLocalPlaying = playerState.Value == 1;
+
+            if (isLocalPlaying != state.IsPlaying)
+            {
+                if (state.IsPlaying)
+                {
+                    await _player.PlayAsync();
+                }
+                else
+                {
+                    await _player.PauseAsync();
+                }
+            }
+
+            if (drift > 1.5 && now - _lastDriftCorrectionUtc >= CorrectionCooldown)
+            {
+                _lastDriftCorrectionUtc = now;
+                await _player.SeekToAsync(targetTime);
+            }
+        }
+        catch
+        {
+            // Ignore transient player API timing issues while the YT player initializes.
+        }
+
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async void OnVideoChanged(string? videoId, string? videoUrl, bool isPlaying, double currentTimeSeconds)
+    {
+        if (string.IsNullOrWhiteSpace(videoId))
+        {
+            return;
+        }
+
+        _viewModel.VideoId = videoId;
+        await ApplyRoomVideoAsync(videoId, isPlaying, currentTimeSeconds);
+
+        UpdateHostHeartbeat();
+    }
+
+    private async Task ApplyRoomVideoAsync(string videoId, bool isPlaying, double currentTimeSeconds)
+    {
+        _viewModel.VideoId = videoId;
+        _viewModel.IsPlaying = isPlaying;
+        _viewModel.CurrentTimeSeconds = currentTimeSeconds;
+
+        if (_isPlayerReady && _player is not null && !string.IsNullOrWhiteSpace(_viewModel.VideoId))
+        {
+            _pendingVideoId = null;
+            await TryLoadVideoAsync(_viewModel.VideoId);
+            if (currentTimeSeconds > 0)
+            {
+                await _player.SeekToAsync(currentTimeSeconds);
+            }
+        }
+        else
+        {
+            _pendingVideoId = _viewModel.VideoId;
+            _pendingCurrentTimeSeconds = currentTimeSeconds;
+            _pendingIsPlaying = isPlaying;
+        }
+    }
+
+    private async Task SendChatAsync(string text)
+    {
+        if (_hubConnection is null || _hubConnection.State != HubConnectionState.Connected)
+        {
+            return;
+        }
+
+        await _hubConnection.SendAsync("SendChat", RoomId, text);
+    }
+
+    private async Task SendReactionAsync(string emoji)
+    {
+        if (_hubConnection is null || _hubConnection.State != HubConnectionState.Connected)
+        {
+            return;
+        }
+
+        await _hubConnection.SendAsync("SendReaction", RoomId, emoji, _viewModel.CurrentTimeSeconds);
+    }
+
+    private async Task OnPlaybackError(string message)
+    {
+        _errorMessage = message;
+        _viewModel.ErrorMessage = message;
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private async Task CopyInvite()
+    {
+        var url = NavigationManager.BaseUri.TrimEnd('/') + $"/room/{RoomId}";
+        var copied = await JS.InvokeAsync<bool>("watchParty.copyToClipboard", url);
+        _errorMessage = copied ? "Invite copied." : "Clipboard blocked by browser.";
+        await InvokeAsync(StateHasChanged);
+    }
+
+    private void RefreshRoleAndHostPresence()
+    {
+        _isHostAvailable = _viewModel.Participants.Any(p => p.IsHost);
+
+        if (!_isHostAvailable)
+        {
+            _errorMessage = "Host left.";
+        }
+        else if (_viewModel.IsHost)
+        {
+            _errorMessage = string.Empty;
+        }
+    }
+
+    private void UpdateHostHeartbeat()
+    {
+        if (_viewModel.IsHost && _isHostAvailable && !string.IsNullOrWhiteSpace(_viewModel.VideoId))
+        {
+            StartHeartbeat();
+        }
+        else
+        {
+            StopHeartbeat();
+        }
+    }
+
+    private void StartHeartbeat()
+    {
+        if (_heartbeatCancellation is not null)
+        {
+            return;
+        }
+
+        _heartbeatCancellation = new CancellationTokenSource();
+        _ = HeartbeatLoopAsync(_heartbeatCancellation.Token);
+    }
+
+    private void StopHeartbeat()
+    {
+        var cancellation = _heartbeatCancellation;
+        if (cancellation is null)
+        {
+            return;
+        }
+
+        _heartbeatCancellation = null;
+        cancellation.Cancel();
+        cancellation.Dispose();
+    }
+
+    private async Task HeartbeatLoopAsync(CancellationToken cancellationToken)
+    {
+        using var timer = new PeriodicTimer(HeartbeatInterval);
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                await timer.WaitForNextTickAsync(cancellationToken);
+                await BroadcastHostPlaybackAsync(cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+        }
+    }
+
+    private async Task BroadcastHostPlaybackAsync(CancellationToken cancellationToken)
+    {
+        if (_hubConnection?.State != HubConnectionState.Connected || _player is null || !_viewModel.IsHost || !_isHostAvailable)
+        {
+            return;
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var (currentTime, playerState) = await TryGetPlaybackStateAsync();
+        if (!currentTime.HasValue || !playerState.HasValue)
+        {
+            return;
+        }
+
+        var isPlaying = playerState == 1;
+        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        _viewModel.IsPlaying = isPlaying;
+        _viewModel.CurrentTimeSeconds = currentTime.Value;
+        _viewModel.ServerTimeUnixMs = now;
+
+        await _hubConnection.SendAsync("HostHeartbeat", RoomId, new PlaybackStateDto(isPlaying, Math.Max(0, currentTime.Value), now, now));
+    }
+
+    private async Task<(double? CurrentTime, int? PlayerState)> TryGetPlaybackStateAsync()
+    {
+        if (_player is null)
+        {
+            return (null, null);
+        }
+
+        try
+        {
+            var currentTime = await _player.GetCurrentTimeAsync();
+            var playerState = await _player.GetPlayerStateAsync();
+            return (currentTime, playerState);
+        }
+        catch
+        {
+            return (null, null);
+        }
+    }
+
+    private async Task TryLoadVideoAsync(string? videoId)
+    {
+        if (_player is null || string.IsNullOrWhiteSpace(videoId))
+        {
+            return;
+        }
+
+        try
+        {
+            await _player.LoadVideoAsync(videoId);
+        }
+        catch
+        {
+        }
+    }
+
+    private async Task OnPlayerReadyAsync()
+    {
+        _isPlayerReady = true;
+
+        if (_player is null)
+        {
+            return;
+        }
+
+        var pendingVideoId = _pendingVideoId;
+        if (!string.IsNullOrWhiteSpace(pendingVideoId))
+        {
+            _pendingVideoId = null;
+            await TryLoadVideoAsync(pendingVideoId);
+
+            var pendingTime = _pendingCurrentTimeSeconds;
+            if (pendingTime > 0)
+            {
+                await _player.SeekToAsync(pendingTime);
+            }
+            try
+            {
+                if (_pendingIsPlaying)
+                {
+                    await _player.PlayAsync();
+                }
+                else
+                {
+                    await _player.PauseAsync();
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        StopHeartbeat();
+
+        if (_hubConnection is null)
+        {
+            return;
+        }
+
+        try
+        {
+            if (_hubConnection.State == HubConnectionState.Connected)
+            {
+                await _hubConnection.SendAsync("LeaveRoom", RoomId);
+            }
+
+            await _hubConnection.DisposeAsync();
+        }
+        catch
+        {
+        }
+    }
+}
