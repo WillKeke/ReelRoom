@@ -1,16 +1,20 @@
 # Security
 
-This project uses the guidance in `docs/SECURITY.md` for the current threat model and hardening status.
+This project is intentionally open for review and contribution.
 
-If you discover a security issue in this repository, please open a GitHub issue with:
+## Scope
+- Core threat model and current controls are documented in `docs/SECURITY.md`.
+- This includes request/input validation, host authorization, connection limits, and header hardening.
 
-- A short description of the issue and impact
-- Reproduction steps
-- Relevant logs or error output
+## Reporting a vulnerability
+- For high-impact issues (RCE, data leakage, auth bypass, etc.), use GitHub Security Advisories on this repository.
+- For other bugs or feature requests, use GitHub Issues with a clear reproduction path and impact notes.
 
-The project intentionally has no user authentication by design for the MVP.
-Contributions that affect security controls should include:
+## Safe disclosure guidance
+- Provide a short summary, affected endpoint/action, and concrete reproduction steps.
+- Include request/URL examples and expected vs actual output.
+- If available, include a minimal proof-of-concept and logs.
 
-- A clear explanation of the threat model change
-- New/updated validation and authorization checks
-- Updated security-focused tests
+## Runtime notes for contributors
+- The project is MVP-grade and does not use persistent storage.
+- If you add persistence, authentication, or hosted state, re-run the security review documented in `docs/SECURITY.md`.

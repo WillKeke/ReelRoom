@@ -56,3 +56,11 @@ node_modules/
 appsettings.Development.json
 secrets.json
 
+# Azure publish artifacts
+pp.xml
+ReelRoom/Properties/PublishProfiles/*.pubxml
+ReelRoom/Properties/serviceDependencies.local.json
+
+# Local project notes / generated prompts
+Sequential Prompts.md
+
