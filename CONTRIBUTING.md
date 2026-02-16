@@ -5,7 +5,7 @@ Thanks for taking the time to contribute to **ReelRoom**.
 ## Getting started
 
 - Clone the repository.
-- Open `WepParty.slnx` in Visual Studio.
+- Open `ReelRoom.slnx` in Visual Studio.
 - Restore dependencies and build the solution from the root:
   - `dotnet restore`
   - `dotnet build`
@@ -17,6 +17,8 @@ Thanks for taking the time to contribute to **ReelRoom**.
 - If you touch UI, keep components responsive and test on desktop + mobile.
 - Run tests before opening a PR:
   - `dotnet test`
+- Run a local instance:
+  - `dotnet run --project ReelRoom --launch-profile http`
 
 ## PR checklist
 
